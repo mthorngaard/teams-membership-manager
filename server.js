@@ -4,7 +4,9 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {GraphClient} = require('./graph-client');
 const ROOT = __dirname, BASE = 'http://localhost:3000';
-const SCOPES = 'User.Read User.ReadBasic.All Team.ReadBasic.All Channel.ReadBasic.All TeamMember.Read.All TeamMember.ReadWriteNonOwnerRole.All ChannelMember.ReadWrite.All';
+const SCOPES = 'User.Read User.ReadBasic.All Team.ReadBasic.All Channel.ReadBasic.All TeamMember.Read.All TeamMember.ReadWriteNonOwnerRole.All ChannelMember.ReadWrite.All GroupMember.Read.All';
+const MAX_RECIPIENTS=300;
+const GUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const sessions = new Map();
 let catalog = fs.existsSync(path.join(ROOT,'data/catalog.json')) ? JSON.parse(fs.readFileSync(path.join(ROOT,'data/catalog.json'))) : JSON.parse(fs.readFileSync(path.join(ROOT,'teams-import.json')));
 function validateCatalog(items) {
@@ -62,6 +64,54 @@ async function graph(token, endpoint, method='GET', body) {
   return token.request({action:'request',url,method,body});
 }
 async function all(token,endpoint) {let values=[];do {const d=await graph(token,endpoint);values.push(...(d.value||[]));endpoint=d['@odata.nextLink'];}while(endpoint);return values;}
+function parseRecipients(input){
+  const raw=Array.isArray(input)?input:typeof input==='string'?input.split(/[\r\n,;]+/):[];
+  const seen=new Set(),list=[];
+  for(const value of raw){
+    if(typeof value!=='string')continue;
+    const text=value.trim();if(!text||text.length>320)continue;
+    const key=text.toLocaleLowerCase('en');if(seen.has(key))continue;seen.add(key);list.push(text);
+  }
+  return list;
+}
+const odataString=value=>"'"+value.replace(/'/g,"''")+"'";
+function groupAccessError(e){
+  if(e.status===403||/forbidden|insufficient/i.test(e.message)){const error=Error('Microsoft refused to read the group (403). Sign in again and consent to GroupMember.Read.All. An administrator may need to approve it.');error.status=403;return error;}
+  return e;
+}
+async function findGroups(token,entry){
+  const filter=GUID.test(entry)?null:entry.includes('@')?`mail eq ${odataString(entry)}`:`displayName eq ${odataString(entry)}`;
+  try{
+    if(!filter)return [await graph(token,'/groups/'+encodeURIComponent(entry)+'?$select=id,displayName')];
+    return await all(token,'/groups?$select=id,displayName&$filter='+encodeURIComponent(filter));
+  }catch(e){if(e.status===404&&!filter)return [];throw groupAccessError(e);}
+}
+// Turns what the administrator typed (UPNs, object IDs, group names or IDs) into a de-duplicated list of users.
+async function resolveRecipients(token,entries,limit=MAX_RECIPIENTS){
+  const users=new Map(),results=[];
+  const addUser=(u,source)=>{if(u?.id&&!users.has(u.id))users.set(u.id,{id:u.id,displayName:u.displayName||u.userPrincipalName||u.id,userPrincipalName:u.userPrincipalName||'',source});};
+  for(const entry of entries){
+    try{
+      let user=null;
+      if(GUID.test(entry)||entry.includes('@')){
+        try{user=await graph(token,'/users/'+encodeURIComponent(entry)+'?$select=id,displayName,userPrincipalName');}
+        catch(e){if(e.status!==404&&!/not found|does not exist|resource.*not exist/i.test(e.message))throw e;}
+      }
+      if(user)addUser(user,'');
+      else{
+        const groups=await findGroups(token,entry);
+        if(!groups.length)throw Error('No user or group was found with this name, address, or ID.');
+        if(groups.length>1)throw Error('Several groups have this name. Use the group ID or its email address instead.');
+        const group=groups[0];
+        let members;try{members=await all(token,`/groups/${group.id}/transitiveMembers/microsoft.graph.user?$select=id,displayName,userPrincipalName&$top=999`);}catch(e){throw groupAccessError(e);}
+        members.forEach(m=>addUser(m,group.displayName));
+        results.push({name:entry,status:`Group "${group.displayName}": ${members.length} user${members.length===1?'':'s'} found`});
+      }
+    }catch(e){results.push({name:entry,status:'Error: '+e.message});}
+    if(users.size>limit)throw Error(`The list contains more than ${limit} users. Split it into smaller runs.`);
+  }
+  return {users:[...users.values()],results};
+}
 async function ensureMember(token,endpoint,userId,syncDelayMs=2000) {
   const isChannel=endpoint.includes('/channels/');
   function describe(e,action){
@@ -80,8 +130,12 @@ async function ensureMember(token,endpoint,userId,syncDelayMs=2000) {
 async function addOne(token,item,userId,teams,options={}) {
   const syncDelayMs=options.syncDelayMs??2000,retryDelayMs=options.retryDelayMs??5000,teamPath=`/teams/${item.teamId}`;
   if(item.type!=='team'){
-    const actual=await graph(token,`${teamPath}/channels/${encodeURIComponent(item.channelId)}?$select=membershipType`);
-    if(actual.membershipType!==item.type)throw Error('The channel type has changed. Update the list.');
+    const key=item.teamId+':'+item.channelId;
+    if(!options.verified?.has(key)){
+      const actual=await graph(token,`${teamPath}/channels/${encodeURIComponent(item.channelId)}?$select=membershipType`);
+      if(actual.membershipType!==item.type)throw Error('The channel type has changed. Update the list.');
+      options.verified?.add(key);
+    }
   }
   if(item.type!=='shared'){
     if(!teams.has(item.teamId)){try{teams.set(item.teamId,{status:await ensureMember(token,teamPath+'/members',userId,syncDelayMs)});}catch(e){teams.set(item.teamId,{error:e.message});}}
@@ -131,20 +185,26 @@ const server=http.createServer(async(req,res)=>{
       if(url.pathname==='/api/channels'){const id=url.searchParams.get('teamId');if(!/^[a-f0-9-]{36}$/i.test(id))throw Error('Invalid team ID.');return send(res,200,await all(session.token,`/teams/${id}/channels?$select=id,displayName,membershipType`));}
       if(url.pathname==='/api/add'&&req.method==='POST') {
         if(session.busy) return send(res,409,{error:'An addition is already running.'});
-        const b=await read(req);if(typeof b.user!=='string'||!b.user.trim()||!Array.isArray(b.indices)||!b.indices.length||b.indices.some(i=>!Number.isInteger(i)||!catalog[i]))throw Error('Enter a user and select at least one entry.');
+        const b=await read(req),entries=parseRecipients(b.users??b.user);
+        if(!entries.length||!Array.isArray(b.indices)||!b.indices.length||b.indices.some(i=>!Number.isInteger(i)||!catalog[i]))throw Error('Enter at least one user or group and select at least one entry.');
         const chosen=[...new Set(b.indices)].map(i=>({...catalog[i]}));session.busy=true;
-        session.progress={runId:b.runId,total:chosen.length,completed:0,current:'Finding user',running:true,failed:0};
+        session.progress={runId:b.runId,total:chosen.length,completed:0,current:'Finding users and groups',running:true,failed:0};
         try {
           if(chosen.some(x=>!x.teamId||x.type==='channel'||(x.type!=='team'&&!x.channelId)))throw Error('Look up the team and channel IDs, or enter them, before adding the user.');
-          const user=await graph(session.token,'/users/'+encodeURIComponent(b.user.trim())+'?$select=id,displayName,userPrincipalName');
-          const results=[],teams=new Map();
-          for(const item of chosen){
-            session.progress.current=item.name;
-            try{results.push({name:item.name,status:await addOne(session.token,item,user.id,teams)});}
-            catch(e){session.progress.failed++;results.push({name:item.name,status:'Error: '+e.message});}
-            finally{session.progress.completed++;}
+          const recipients=await resolveRecipients(session.token,entries);
+          const results=recipients.results.filter(x=>x.status.startsWith('Error:')).map(x=>({user:x.name,name:'',status:x.status})),lookups=recipients.results.filter(x=>!x.status.startsWith('Error:'));
+          session.progress.total=recipients.users.length*chosen.length;session.progress.failed=results.length;
+          const verified=new Set();
+          for(const user of recipients.users){
+            const label=user.displayName+(user.source?` (group ${user.source})`:''),teams=new Map();
+            for(const item of chosen){
+              session.progress.current=user.displayName+' → '+item.name;
+              try{results.push({user:label,name:item.name,status:await addOne(session.token,item,user.id,teams,{verified})});}
+              catch(e){session.progress.failed++;results.push({user:label,name:item.name,status:'Error: '+e.message});}
+              finally{session.progress.completed++;}
+            }
           }
-          return send(res,200,{user,results});
+          return send(res,200,{users:recipients.users,lookups,results});
         }finally{session.busy=false;session.progress.running=false;session.progress.current=session.progress.completed===session.progress.total?'Finished':'Stopped before every entry was processed';}
       }
       return send(res,404,{error:'Not found.'});
@@ -155,5 +215,5 @@ const server=http.createServer(async(req,res)=>{
 });
 if(require.main===module)server.listen(3000,'127.0.0.1',()=>console.log('Open '+BASE));
 process.on('exit',()=>{for(const session of sessions.values())session.token?.close();});
-module.exports={validateCatalog,resolveNames,resolveCatalog,ensureMember,addOne,server};
+module.exports={parseRecipients,resolveRecipients,validateCatalog,resolveNames,resolveCatalog,ensureMember,addOne,server};
 

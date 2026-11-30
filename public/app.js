@@ -41,9 +41,9 @@ function updateControls(){
   resolveButton.setAttribute('aria-busy',String(resolving));
   const selected=$('list').querySelectorAll('input:checked').length;
   $('add').disabled=!state.me||!selected||adding||resolving;
-  $('add').textContent=adding?'Adding user…':'Add user to selected';
+  $('add').textContent=adding?'Adding…':'Add to selected';
   $('add').setAttribute('aria-busy',String(adding));
-  addHelp.textContent=adding?'Memberships are being processed. Wait for the results.':!state.me?'Sign in with Graph to add a user.':!selected?'Select at least one team with a found team ID.':`${selected} entries selected. Enter the user's sign-in address above.`;
+  addHelp.textContent=adding?'Memberships are being processed. Wait for the results.':!state.me?'Sign in with Graph to add users.':!selected?'Select at least one team with a found team ID.':!recipientList().length?`${selected} entries selected. Enter at least one user or group above.`:`${recipientList().length} user/group entries and ${selected} destinations selected.`;
 }
 $('list').addEventListener('change',updateControls);
 $('load').textContent='Get the organization\'s teams';
@@ -88,10 +88,39 @@ async function init(){state=await api('/api/state');if(state.catalogVersion!==2)
 $('editor').onsubmit=e=>{e.preventDefault();run(async()=>{const x=editing>=0?{...state.catalog[editing]}:{};for(const k of ['name','teamId','type','channelId'])x[k]=$(k).value.trim();if(x.type==='channel'){x.teamName=$('teamName').value.trim();x.channelName=$('channelName').value.trim();}else{delete x.teamName;delete x.channelName;}const items=[...state.catalog];if(editing>=0)items[editing]=x;else items.push(x);await save(items);reset();message('The list is saved.');if(state.me&&state.catalog.some(unresolved))await resolveList();});};
 $('cancel').onclick=reset;
 $('selectAll').onclick=()=>{const all=[...$('list').querySelectorAll('input:not(:disabled)')];const checked=!all.every(x=>x.checked);all.forEach(x=>x.checked=checked);updateControls();};
-$('load').onclick=()=>run(async()=>{teams=await api('/api/teams');$('team').replaceChildren();option($('team'),'','Select team');teams.forEach(t=>option($('team'),t.id,t.displayName));message(teams.length?'Select a team to get its channels.':'No teams were found in the organization. Check that you are signed in with the right work account.');});
+$('load').onclick=()=>run(async()=>{teams=(await api('/api/teams')).sort((a,b)=>a.displayName.localeCompare(b.displayName,undefined,{sensitivity:'base'}));$('teamSearch').value='';$('teamSearch').disabled=!teams.length;renderTeams();message(teams.length?'Select a team to get its channels.':'No teams were found in the organization. Check that you are signed in with the right work account.');});
+function matchingTeams(query){const terms=query.toLocaleLowerCase().split(/\s+/).filter(Boolean);return teams.filter(t=>terms.every(w=>t.displayName.toLocaleLowerCase().includes(w)));}
+function renderTeams(){
+  const selected=$('team').value,shown=matchingTeams($('teamSearch').value);
+  $('team').replaceChildren();
+  if(!shown.length){const o=document.createElement('option');o.value='';o.disabled=true;o.textContent=teams.length?'No teams match the search':'Select team (get teams first)';$('team').append(o);}
+  shown.forEach(t=>option($('team'),t.id,t.displayName));
+  if(shown.some(t=>t.id===selected))$('team').value=selected;
+  $('teamCount').textContent=teams.length?(shown.length===teams.length?`${teams.length} teams. Type to search.`:`${shown.length} of ${teams.length} teams match.`):'';
+}
+$('teamSearch').addEventListener('input',renderTeams);
+$('teamSearch').addEventListener('keydown',e=>{
+  if(e.key==='Enter'){e.preventDefault();const first=matchingTeams($('teamSearch').value)[0];if(first){$('team').value=first.id;$('team').dispatchEvent(new Event('change'));}}
+  else if(e.key==='ArrowDown'&&$('team').options.length&&!$('team').options[0].disabled){e.preventDefault();$('team').focus();if(!$('team').value)$('team').selectedIndex=0;}
+});
 $('team').onchange=()=>run(async()=>{const id=$('team').value;$('channel').replaceChildren();option($('channel'),'','Entire team');channels=[];if(!id){updateEditor();return;}$('teamId').value=id;$('name').value=teams.find(t=>t.id===id).displayName;$('type').value='team';$('channelId').value='';updateEditor();channels=await api('/api/channels?teamId='+encodeURIComponent(id));channels.forEach(c=>option($('channel'),c.id,c.displayName+' · '+types[c.membershipType]));});
 $('channel').onchange=()=>{const c=channels.find(x=>x.id===$('channel').value),t=teams.find(x=>x.id===$('team').value);$('channelId').value=c?.id||'';$('type').value=c?.membershipType||'team';$('name').value=t.displayName+(c?' / '+c.displayName:'');updateEditor();};
-$('add').onclick=()=>run(async()=>{const indices=[...$('list').querySelectorAll('input:checked')].map(x=>Number(x.value)),user=$('user').value.trim();if(!user||!indices.length)throw Error('Enter a user and select at least one entry.');if(!confirm('Add '+user+' to:\n'+indices.map(i=>state.catalog[i].name).join('\n')+'\n\nPrivate and standard channels also give access to the team and all of its standard channels.'))return;adding=true;updateControls();$('results').replaceChildren();const runId=crypto.randomUUID();const stopProgress=startProgress(runId,indices.length);message('Adding memberships. Please wait…');try{const d=await api('/api/add',{user,indices,runId});message('Processing finished for '+d.user.displayName+'.');d.results.forEach(x=>{const p=document.createElement('p');p.textContent=x.name+' — '+x.status;$('results').append(p);});}finally{await stopProgress();adding=false;updateControls();}});
+const recipientList=()=>[...new Set($('user').value.split(/[\r\n,;]+/).map(x=>x.trim()).filter(Boolean))];
+$('user').addEventListener('input',updateControls);
+$('add').onclick=()=>run(async()=>{
+  const indices=[...$('list').querySelectorAll('input:checked')].map(x=>Number(x.value)),users=recipientList();
+  if(!users.length||!indices.length)throw Error('Enter at least one user or group and select at least one entry.');
+  if(!confirm('Add '+users.length+' user'+(users.length===1?'':'s')+'/group'+(users.length===1?'':'s')+':\n'+users.join('\n')+'\n\nto '+indices.length+' entr'+(indices.length===1?'y':'ies')+':\n'+indices.map(i=>state.catalog[i].name).join('\n')+'\n\nUsers in a group are added individually. Private and standard channels also give access to the team and all of its standard channels.'))return;
+  adding=true;updateControls();$('results').replaceChildren();const runId=crypto.randomUUID();const stopProgress=startProgress(runId,users.length*indices.length);message('Adding memberships. Please wait…');
+  try{
+    const d=await api('/api/add',{users,indices,runId});
+    const failed=d.results.filter(x=>x.status.startsWith('Error:')).length;
+    message(`Processing finished for ${d.users.length} user${d.users.length===1?'':'s'}`+(failed?` · ${failed} error${failed===1?'':'s'}`:'')+'.');
+    const line=text=>{const p=document.createElement('p');p.textContent=text;$('results').append(p);};
+    d.lookups.forEach(x=>line(x.name+' — '+x.status));
+    d.results.forEach(x=>line((x.user?x.user+' → ':'')+(x.name?x.name+' — ':'')+x.status));
+  }finally{await stopProgress();adding=false;updateControls();}
+});
 $('export').onclick=()=>{const blob=new Blob([JSON.stringify(state.catalog,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='teams-channels.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
 $('import').onchange=()=>run(async()=>{const file=$('import').files[0];if(!file)return;try{const items=JSON.parse(await file.text());if(!confirm('Replace the existing list with the imported list?'))return;await save(items);reset();message('The list is imported.');if(state.me&&state.catalog.some(unresolved))await resolveList();}finally{$('import').value='';}});
 run(async()=>{await init();if(state.me&&state.catalog.some(unresolved))await resolveList();});

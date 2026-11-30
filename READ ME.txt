@@ -5,8 +5,10 @@ TEAMS AND CHANNEL ADMINISTRATION
 3. Double-click Start.cmd.
 4. Open http://localhost:3000 and choose Sign in with Graph.
 5. Sign in with your organization's work account.
-6. Get teams and channels, and build your own access list.
-7. Enter the user's sign-in address, select access, and confirm the addition.
+6. Get teams and channels, and build your own access list. Type in the search box to find a team quickly.
+7. Enter one or more users or groups (one per line), select access, and confirm the addition.
+   Users in a group are added individually. A run is limited to 300 users.
+   After upgrading, sign out and sign in again to consent to GroupMember.Read.All.
 
 The list starts empty. No organization data is included.
 The Graph module is installed automatically when needed for the current user.

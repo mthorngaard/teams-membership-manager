@@ -27,3 +27,10 @@ progress::-webkit-progress-bar { background: #dbeafe; border-radius: 10px; }
 progress::-webkit-progress-value { background: #2563eb; border-radius: 10px; transition: width .3s ease; }
 .progress-panel .hint { margin: 10px 0 0; }
 @media(max-width:600px) { .brand { gap: 14px; flex-wrap: wrap; }  .brand span { border: 0; padding: 0; } }
+
+textarea{width:100%;border:1px solid #cbd3e1;border-radius:7px;padding:11px;font:inherit;background:white;resize:vertical}
+#team{padding:4px}
+#team option{padding:6px 8px;border-radius:4px}
+#teamCount{margin:6px 0}
+#results p{white-space:pre-line}
+
